@@ -18,6 +18,9 @@ import {
   polarAdminStatsFromLists,
   polarDiscountId,
   polarReferralDiscountId,
+  polarApiVersion,
+  POLAR_API_VERSION_DEFAULT,
+  createPolarCheckout,
   polarSubHitFromItem,
   polarChangeProductBody,
   polarResumeBody,
@@ -533,5 +536,65 @@ describe("subscription PATCH requests", () => {
     assert.deepEqual(calls[0].body, { product_id: "prod_yearly_1", proration_behavior: "invoice" });
     assert.deepEqual(polarChangeProductBody("p"), { product_id: "p", proration_behavior: "invoice" });
     assert.deepEqual(polarResumeBody(), { cancel_at_period_end: false });
+  });
+});
+
+describe("Polar API version pin", () => {
+  async function headersFor(run: () => Promise<unknown>, version?: string) {
+    const seen: Record<string, string>[] = [];
+    const realFetch = globalThis.fetch;
+    const env = { ...process.env };
+    process.env.POLAR_ACCESS_TOKEN = "polar_test_token";
+    process.env.POLAR_PRODUCT_ID_MONTHLY = "prod_monthly_1";
+    process.env.POLAR_PRODUCT_ID_YEARLY = "prod_yearly_1";
+    delete process.env.POLAR_API_URL;
+    delete process.env.POLAR_SERVER;
+    if (version === undefined) delete process.env.POLAR_API_VERSION;
+    else process.env.POLAR_API_VERSION = version;
+    globalThis.fetch = (async (_url: string, init?: RequestInit) => {
+      seen.push({ ...((init?.headers as Record<string, string> | undefined) ?? {}) });
+      return new Response(JSON.stringify({ url: "https://polar.sh/checkout/x", current_period_end: "2026-11-24T00:00:00Z" }), {
+        status: 200,
+      });
+    }) as typeof fetch;
+    try {
+      await run();
+      return seen;
+    } finally {
+      globalThis.fetch = realFetch;
+      process.env = env;
+    }
+  }
+
+  it("defaults to 2026-10", () => {
+    assert.equal(POLAR_API_VERSION_DEFAULT, "2026-10");
+  });
+
+  it("checkout sends Polar-Version and keeps the token", async () => {
+    const seen = await headersFor(() =>
+      createPolarCheckout({ email: "a@b.co", userId: "u1", successUrl: "https://stomplab.app/upgrade?ok=1", interval: "month" }),
+    );
+    assert.ok(seen.length >= 1);
+    for (const h of seen) {
+      assert.equal(h["Polar-Version"], "2026-10");
+      assert.equal(h.Authorization, "Bearer polar_test_token");
+    }
+  });
+
+  it("subscription PATCH sends Polar-Version", async () => {
+    const seen = await headersFor(() => resumePolarSubscription("sub_abc12345"));
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0]["Polar-Version"], "2026-10");
+  });
+
+  it("POLAR_API_VERSION overrides the default, and a malformed value is ignored", async () => {
+    const next = await headersFor(() => resumePolarSubscription("sub_abc12345"), "2027-01");
+    assert.equal(next[0]["Polar-Version"], "2027-01");
+    const bad = await headersFor(() => resumePolarSubscription("sub_abc12345"), "latest");
+    assert.equal(bad[0]["Polar-Version"], "2026-10");
+    process.env.POLAR_API_VERSION = " 2027-01 ";
+    assert.equal(polarApiVersion(), "2027-01");
+    delete process.env.POLAR_API_VERSION;
+    assert.equal(polarApiVersion(), "2026-10");
   });
 });

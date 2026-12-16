@@ -7,6 +7,29 @@ function polarBase() {
   return "https://api.polar.sh";
 }
 
+/**
+ * Polar API version every call is pinned to. With no Polar-Version header,
+ * Polar answers with whatever version is Current, and Current moves every
+ * quarter (first week of January, April, July and October). A pinned version
+ * is removed about six months after it stops being Current, and a request
+ * for a removed version gets 404, so move this forward before then.
+ * POLAR_API_VERSION (YYYY-MM) in the environment overrides it.
+ */
+export const POLAR_API_VERSION_DEFAULT = "2026-10";
+
+export function polarApiVersion(): string {
+  const v = (process.env.POLAR_API_VERSION ?? "").trim();
+  return /^\d{4}-\d{2}$/.test(v) ? v : POLAR_API_VERSION_DEFAULT;
+}
+
+/** fetch() for Polar's API: the same call, plus the pinned Polar-Version header. */
+function polarFetch(url: string, init: RequestInit = {}): Promise<Response> {
+  return fetch(url, {
+    ...init,
+    headers: { ...((init.headers as Record<string, string> | undefined) ?? {}), "Polar-Version": polarApiVersion() },
+  });
+}
+
 function envFirst(...keys: string[]): string {
   for (const k of keys) {
     const v = (process.env[k] ?? "").trim();
@@ -169,7 +192,7 @@ export async function fetchPolarAdminStats(owner: string[] = []): Promise<PolarA
   if (!token) return EMPTY_POLAR_ADMIN;
   const headers = { Authorization: `Bearer ${token}`, Accept: "application/json" };
   const get = async (path: string) => {
-    const res = await fetch(`${polarBase()}${path}`, { headers });
+    const res = await polarFetch(`${polarBase()}${path}`, { headers });
     if (!res.ok) return null;
     return res.json();
   };
@@ -481,7 +504,7 @@ export async function createPolarCheckout(opts: {
   for (const body of bodies) {
     for (const url of urls) {
       try {
-        const res = await fetch(url, {
+        const res = await polarFetch(url, {
           method: "POST",
           headers: {
             Authorization: `Bearer ${token}`,
@@ -517,7 +540,7 @@ export async function createPolarCheckout(opts: {
 export async function fetchPolarCheckout(id: string): Promise<Record<string, unknown> | null> {
   const token = polarToken();
   if (!token || !id) return null;
-  const res = await fetch(`${polarBase()}/v1/checkouts/${encodeURIComponent(id)}`, {
+  const res = await polarFetch(`${polarBase()}/v1/checkouts/${encodeURIComponent(id)}`, {
     headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
   });
   if (!res.ok) return null;
@@ -562,7 +585,7 @@ export async function lookupPolarCustomer(opts: {
   }
   for (const url of queries) {
     try {
-      const res = await fetch(url, {
+      const res = await polarFetch(url, {
         headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
       });
       if (!res.ok) continue;
@@ -596,7 +619,7 @@ export async function ensurePolarCustomer(opts: {
   const token = polarToken();
   if (!token || !opts.email) return "";
   try {
-    const res = await fetch(`${polarBase()}/v1/customers/`, {
+    const res = await polarFetch(`${polarBase()}/v1/customers/`, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${token}`,
@@ -623,7 +646,7 @@ async function patchPolarCustomerEmail(id: string, email: string) {
   const em = email.trim().toLowerCase();
   if (!token || !id || !em) return;
   try {
-    await fetch(`${polarBase()}/v1/customers/${encodeURIComponent(id)}`, {
+    await polarFetch(`${polarBase()}/v1/customers/${encodeURIComponent(id)}`, {
       method: "PATCH",
       headers: {
         Authorization: `Bearer ${token}`,
@@ -646,7 +669,7 @@ export async function polarPublicPortalUrl(): Promise<string> {
   const token = polarToken();
   if (!token) return "";
   try {
-    const res = await fetch(`${polarBase()}/v1/organizations/?limit=1`, {
+    const res = await polarFetch(`${polarBase()}/v1/organizations/?limit=1`, {
       headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
     });
     if (!res.ok) return "";
@@ -731,7 +754,7 @@ export async function createCustomerPortalSession(opts: {
   for (const body of bodies) {
     for (const url of urls) {
       try {
-        const res = await fetch(url, {
+        const res = await polarFetch(url, {
           method: "POST",
           headers: {
             Authorization: `Bearer ${token}`,
@@ -910,7 +933,7 @@ async function lookupOrCreateReferralDiscount(): Promise<string> {
     "Content-Type": "application/json",
   };
   try {
-    const listed = await fetch(`${polarBase()}/v1/discounts/?limit=100`, { headers });
+    const listed = await polarFetch(`${polarBase()}/v1/discounts/?limit=100`, { headers });
     if (listed.ok) {
       const json = await listed.json();
       const hit = polarListDiscounts(json).find(discountLooksLikeReferral);
@@ -937,7 +960,7 @@ async function lookupOrCreateReferralDiscount(): Promise<string> {
   ];
   for (const body of bodies) {
     try {
-      const res = await fetch(`${polarBase()}/v1/discounts/`, {
+      const res = await polarFetch(`${polarBase()}/v1/discounts/`, {
         method: "POST",
         headers,
         body: JSON.stringify(body),
@@ -990,7 +1013,7 @@ export async function applyPolarSubscriptionDiscount(
   ];
   for (const body of bodies) {
     try {
-      const res = await fetch(`${polarBase()}/v1/subscriptions/${encodeURIComponent(sub)}`, {
+      const res = await polarFetch(`${polarBase()}/v1/subscriptions/${encodeURIComponent(sub)}`, {
         method: "PATCH",
         headers,
         body: JSON.stringify(body),
@@ -1022,7 +1045,7 @@ export async function cancelPolarAtPeriodEnd(
   ];
   for (const body of bodies) {
     try {
-      const res = await fetch(`${polarBase()}/v1/subscriptions/${encodeURIComponent(sub)}`, {
+      const res = await polarFetch(`${polarBase()}/v1/subscriptions/${encodeURIComponent(sub)}`, {
         method: "PATCH",
         headers,
         body: JSON.stringify(body),
@@ -1065,7 +1088,7 @@ async function patchPolarSubscription(
   const sub = subscriptionId.trim();
   if (!token || !sub) return { ok: false, json: {} };
   try {
-    const res = await fetch(`${polarBase()}/v1/subscriptions/${encodeURIComponent(sub)}`, {
+    const res = await polarFetch(`${polarBase()}/v1/subscriptions/${encodeURIComponent(sub)}`, {
       method: "PATCH",
       headers: {
         Authorization: `Bearer ${token}`,
@@ -1158,7 +1181,7 @@ export async function lookupPolarSubscription(opts: {
   }
   for (const url of queries) {
     try {
-      const res = await fetch(url, { headers });
+      const res = await polarFetch(url, { headers });
       if (!res.ok) continue;
       const json = await res.json();
       const items = polarListItems(json);
