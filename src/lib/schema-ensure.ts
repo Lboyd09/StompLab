@@ -2,10 +2,12 @@ import type { Sql } from "./db";
 
 /**
  * The security migrations (0014 to 0021), plus the setlist and download tables
- * (0022, 0023) and pending invites (0024), as idempotent single statements. The
- * migration files are the source of truth; this list runs the same DDL once per
- * process so a host that never ran `npm run db:migrate` still has the columns
- * the quota, webhook and feedback code reads. Keep it in step with those files.
+ * (0022, 0023), pending invites (0024) and the Data API lockdown (0025), as
+ * idempotent single statements. The migration files are the source of truth;
+ * this list runs the same DDL once per process so a host that never ran
+ * `npm run db:migrate` still has the columns the quota, webhook and feedback
+ * code reads, and its tables closed to Supabase's API. Keep it in step with
+ * those files.
  */
 export const SECURITY_SCHEMA_STATEMENTS: string[] = [
   `alter table feedback add column if not exists approved_at timestamptz`,
@@ -71,6 +73,74 @@ export const SECURITY_SCHEMA_STATEMENTS: string[] = [
        where lower(e2.email) = m.em
          and not exists (select 1 from "user" x2 where x2.id = e2.user_id)
      ) = 1`,
+  // 0025: RLS on every public table and no Data API (anon/authenticated) access.
+  // Re-runs only touch what is still open, so a cold start takes no table locks.
+  `do $$
+  declare
+    t record;
+    api_roles oid[];
+  begin
+    -- RLS on every table in public that does not have it yet. Already-locked
+    -- tables are skipped, so a re-run takes no table locks.
+    for t in
+      select c.relname
+      from pg_class c
+      join pg_namespace n on n.oid = c.relnamespace
+      where n.nspname = 'public'
+        and c.relkind in ('r', 'p')
+        and not c.relrowsecurity
+    loop
+      begin
+        execute format('alter table public.%I enable row level security', t.relname);
+      exception when insufficient_privilege then
+        raise warning 'lockdown: not the owner of public.%, RLS left off', t.relname;
+      end;
+    end loop;
+
+    -- Supabase's API roles. PGLite has neither, so this part is skipped there.
+    select array_agg(oid) into api_roles
+    from pg_roles
+    where rolname in ('anon', 'authenticated');
+    if coalesce(array_length(api_roles, 1), 0) < 2 then
+      return;
+    end if;
+
+    -- Take back the API roles' grants on every table, view and sequence here.
+    for t in
+      select distinct c.relname, c.relkind
+      from pg_class c
+      join pg_namespace n on n.oid = c.relnamespace
+      cross join lateral aclexplode(c.relacl) a
+      where n.nspname = 'public'
+        and c.relkind in ('r', 'p', 'v', 'm', 'f', 'S')
+        and a.grantee = any (api_roles)
+    loop
+      begin
+        execute format(
+          'revoke all on %s public.%I from anon, authenticated',
+          case when t.relkind = 'S' then 'sequence' else 'table' end,
+          t.relname
+        );
+      exception when insufficient_privilege then
+        raise warning 'lockdown: cannot revoke API access on public.%', t.relname;
+      end;
+    end loop;
+
+    if exists (
+      select 1
+      from pg_default_acl d
+      join pg_namespace n on n.oid = d.defaclnamespace
+      cross join lateral aclexplode(d.defaclacl) a
+      where n.nspname = 'public'
+        and d.defaclrole = (select oid from pg_roles where rolname = current_user)
+        and d.defaclobjtype in ('r', 'S')
+        and a.grantee = any (api_roles)
+    ) then
+      execute 'alter default privileges in schema public revoke all on tables from anon, authenticated';
+      execute 'alter default privileges in schema public revoke all on sequences from anon, authenticated';
+    end if;
+  end
+  $$`,
 ];
 
 const g = globalThis as typeof globalThis & { __stompSecuritySchema__?: Promise<void> };
